@@ -1,0 +1,389 @@
+#!/usr/bin/env python3
+"""Uruchamiany co minutę (timer systemd pi-status.timer, jako zwykły użytkownik):
+ 1. zbiera stan Raspberry Pi i Pi-hole i wysyła go na panel ESP32 (sekcja "Raspberry Pi"),
+ 2. pilnuje ESP32: gdy panel nie odpowiada ESP_FAILS minut z rzędu (a router odpowiada),
+    restartuje ESP32 przez USB. Po 3 nieudanych restartach z rzędu przestaje, do pierwszego sukcesu.
+Stan trzymany w /run (RAM), nic nie jest zapisywane na kartę SD.
+Ręcznie: ~/bin/pi-status --print   (pokaż, co byłoby wysłane, nic nie wysyłaj)"""
+import csv, fcntl, ipaddress, json, os, re, select, shutil, socket, subprocess, sys, termios, time, urllib.request
+
+ESP_URL      = os.environ.get("ESP_URL", "http://192.168.1.20")
+ESP_PORT     = os.environ.get("ESP_PORT", "/dev/ttyUSB0")
+STATE_DIR    = os.environ.get("RUNTIME_DIRECTORY", "/tmp/pi-status")
+APP_PW_FILE  = os.path.expanduser("~/.config/pihole-app-password")
+ESP_FAILS    = 3          # minut bez odpowiedzi ESP32 = restart
+RESET_GAP    = 15 * 60    # nie częściej niż co tyle
+MAX_STREAK   = 3          # tyle nieudanych restartów z rzędu, potem przerwa
+PIHOLE_EVERY = 300        # statystyki Pi-hole co tyle sekund
+OUI_FILE     = "/usr/share/ieee-data/oui.csv"   # baza producentów kart sieciowych (pakiet ieee-data)
+PUBIP_EVERY  = 600        # publiczny IP co 10 min
+ROUTE_EVERY  = 1800       # trasa do internetu (CGNAT) co 30 min
+PUBIP_FILE   = os.path.expanduser("~/.local/state/pi-status/public-ip")   # zapis tylko przy zmianie
+
+STATE_FILE = os.path.join(STATE_DIR, "state.json")
+
+
+def sh(*cmd):
+    try:
+        return subprocess.run(cmd, capture_output=True, text=True, timeout=15).stdout.strip()
+    except Exception:
+        return ""
+
+
+def dur(s):
+    s = int(s)
+    if s < 3600:
+        return f"{s // 60} min"
+    if s < 86400:
+        return f"{s // 3600} h {s % 3600 // 60} min"
+    return f"{s // 86400} d {s % 86400 // 3600} h"
+
+
+def num(n):
+    return f"{n:,}".replace(",", " ")
+
+
+def hhmm(t):
+    return time.strftime("%H:%M", time.localtime(t))
+
+
+# ---------------------------------------------------------------- stan Pi
+def power():
+    """vcgencmd get_throttled -> tekst, problem"""
+    try:
+        v = int(sh("vcgencmd", "get_throttled").split("=")[1], 16)
+    except Exception:
+        return "nie wiadomo", False
+    if v == 0:
+        return "OK", False
+    now, past = [], []
+    if v & 0x1: now.append("za niskie napięcie")
+    if v & 0x6: now.append("zwolnione taktowanie")
+    if v & 0x8: now.append("limit temperatury")
+    if v & 0x10000: past.append("za niskie napięcie")
+    if v & 0x60000: past.append("zwolnione taktowanie")
+    if v & 0x80000: past.append("limit temperatury")
+    parts = []
+    if now: parts.append("TERAZ: " + ", ".join(now))
+    if past: parts.append("od startu Pi było: " + ", ".join(past))
+    return "; ".join(parts) + f" ({hex(v)})", bool(now)
+
+
+def pihole_stats(st):
+    """Statystyki z API Pi-hole (hasło aplikacji w ~/.config/pihole-app-password), co PIHOLE_EVERY s."""
+    if time.time() - st.get("pihole_ts", 0) < PIHOLE_EVERY and "pihole" in st:
+        return st["pihole"]
+    try:
+        pw = open(APP_PW_FILE).read().strip()
+    except OSError:
+        res = {"err": "brak hasła aplikacji (~/.config/pihole-app-password)"}
+    else:
+        def api(method, path, sid=None, body=None):
+            hdr = {"Content-Type": "application/json"}
+            if sid:
+                hdr["X-FTL-SID"] = sid
+            req = urllib.request.Request("http://127.0.0.1/api" + path, method=method, headers=hdr,
+                                         data=json.dumps(body).encode() if body is not None else None)
+            with urllib.request.urlopen(req, timeout=10) as f:
+                t = f.read()
+                return json.loads(t) if t else {}
+        try:
+            sid = api("POST", "/auth", body={"password": pw})["session"]["sid"]
+            try:
+                s = api("GET", "/stats/summary", sid)
+                b = api("GET", "/dns/blocking", sid)
+            finally:
+                try:
+                    api("DELETE", "/auth", sid)        # zwolnij sesję
+                except Exception:
+                    pass
+            q = s["queries"]
+            res = {"total": q["total"], "blocked": q["blocked"], "pct": q["percent_blocked"],
+                   "blocking": b.get("blocking", "?"), "lists": s.get("gravity", {}).get("domains_being_blocked")}
+        except Exception as e:
+            res = {"err": f"błąd API Pi-hole ({e.__class__.__name__}: {str(e)[:60]})"}
+    st["pihole"], st["pihole_ts"] = res, time.time()
+    return res
+
+
+def collect(st):
+    rows = []
+    temp = int(open("/sys/class/thermal/thermal_zone0/temp").read()) / 1000
+    rows.append(["Temperatura", f"{temp:.0f} °C", temp >= 75])
+
+    ptxt, pbad = power()
+    rows.append(["Zasilanie", ptxt, pbad])
+
+    load = open("/proc/loadavg").read().split()[0]
+    mi = dict(l.split(":", 1) for l in open("/proc/meminfo"))
+    kb = lambda k: int(mi[k].split()[0])
+    mem = round(100 * (1 - kb("MemAvailable") / kb("MemTotal")))
+    du = shutil.disk_usage("/")
+    disk = round(100 * du.used / du.total)
+    rows.append(["Obciążenie", f"CPU {load} · RAM {mem}% · karta SD {disk}%", mem > 90 or disk > 90])
+
+    svc = {"Pi-hole": "pihole-FTL", "Unbound": "unbound", "Tailscale": "tailscaled"}
+    down = [n for n, u in svc.items() if sh("systemctl", "is-active", u) != "active"]
+    rows.append(["Usługi", "nie działa: " + ", ".join(down) if down else ", ".join(svc) + ": działają", bool(down)])
+
+    try:
+        ts = json.loads(sh("tailscale", "status", "--json"))
+        online = bool(ts.get("Self", {}).get("Online"))
+    except Exception:
+        online = False
+    try:
+        exitnode = "0.0.0.0/0" in (json.loads(sh("tailscale", "debug", "prefs")).get("AdvertiseRoutes") or [])
+    except Exception:
+        exitnode = False
+    rows.append(["Tailscale", ("połączony" if online else "NIEPOŁĄCZONY") + (" · exit node: włączony" if exitnode else ""),
+                 not online])
+
+    ph = pihole_stats(st)
+    if "err" in ph:
+        rows.append(["Pi-hole (24 h)", ph["err"], False])
+    else:
+        txt = f"{num(ph['total'])} zapytań, zablokowane {num(ph['blocked'])} ({ph['pct']:.0f}%)"
+        if ph.get("lists"):
+            txt += f" · na listach {num(ph['lists'])} domen"
+        bad = ph["blocking"] != "enabled"
+        rows.append(["Pi-hole (24 h)", ("BLOKOWANIE WYŁĄCZONE · " if bad else "") + txt, bad])
+
+    upd = "automatyczne"
+    if os.path.exists("/run/reboot-required"):
+        upd += " · czeka na restart (nastąpi w nocy o 4:30)"
+    rows.append(["Aktualizacje", upd, False])
+
+    if st.get("resets"):
+        rows.append(["ESP32 restartowane przez Pi", f"{st['resets']} raz(y), ostatnio {hhmm(st['last_reset'])}", False])
+
+    up = float(open("/proc/uptime").read().split()[0])
+    rows.append(["Pi działa od", dur(up), False])
+    return {"rows": rows}
+
+
+# ---------------------------------------------------------------- publiczny IP i CGNAT
+IP_RECVERR   = getattr(socket, "IP_RECVERR", 11)
+MSG_ERRQUEUE = getattr(socket, "MSG_ERRQUEUE", 0x2000)
+SHARED       = ipaddress.ip_network("100.64.0.0/10")     # pula CGNAT
+
+
+def public_ip():
+    """Adres widziany z internetu (Cloudflare, po IP, bez DNS)."""
+    with urllib.request.urlopen("https://1.1.1.1/cdn-cgi/trace", timeout=8) as f:
+        for line in f.read().decode().splitlines():
+            if line.startswith("ip="):
+                return line[3:]
+    return None
+
+
+def hops(dst="1.1.1.1", maxttl=5):
+    """Mini-traceroute bez uprawnień roota (UDP + IP_RECVERR, jak tracepath)."""
+    out = []
+    for ttl in range(1, maxttl + 1):
+        s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        s.setsockopt(socket.IPPROTO_IP, IP_RECVERR, 1)
+        s.setsockopt(socket.IPPROTO_IP, socket.IP_TTL, ttl)
+        s.connect((dst, 33434 + ttl))
+        t0 = time.time()
+        s.send(b"netmon")
+        p = select.poll()
+        p.register(s, select.POLLERR)
+        hop = None
+        if p.poll(2000):
+            try:
+                _, anc, _, _ = s.recvmsg(64, 512, MSG_ERRQUEUE)
+                for lvl, typ, data in anc:
+                    if lvl == socket.IPPROTO_IP and typ == IP_RECVERR and len(data) >= 24:
+                        hop = [socket.inet_ntoa(data[20:24]), round((time.time() - t0) * 1000), data[5]]
+            except OSError:
+                pass
+        s.close()
+        out.append(hop)
+        if hop and hop[2] == 3:          # cel osiągnięty
+            break
+    return out
+
+
+def netinfo(st):
+    """Wiersze "Publiczny IP", "CGNAT", "Trasa" + zdarzenie przy zmianie publicznego IP."""
+    now, event = time.time(), None
+    if now - st.get("pub_ts", 0) >= PUBIP_EVERY:
+        st["pub_ts"] = now
+        try:
+            ip = public_ip()
+        except Exception:
+            ip = None
+        if ip:
+            try:
+                host = socket.gethostbyaddr(ip)[0]
+            except Exception:
+                host = ""
+            try:
+                prev = open(PUBIP_FILE).read().split()
+            except OSError:
+                prev = []
+            if not prev or prev[0] != ip:
+                if prev:
+                    event = f"publiczny IP zmienił się: {prev[0]} → {ip} (dostawca zerwał/odnowił połączenie)"
+                os.makedirs(os.path.dirname(PUBIP_FILE), exist_ok=True)
+                open(PUBIP_FILE, "w").write(f"{ip} {int(now)}\n")
+                prev = [ip, str(int(now))]
+            st["pub"] = {"ip": ip, "host": host, "since": int(prev[1]) if len(prev) > 1 else None}
+    if now - st.get("route_ts", 0) >= ROUTE_EVERY:
+        st["route_ts"] = now
+        try:
+            st["route"] = hops()
+        except Exception:
+            st["route"] = None
+
+    rows = []
+    pub = st.get("pub")
+    if pub:
+        txt = pub["ip"] + (f" ({pub['host']})" if pub["host"] else "")
+        if pub.get("since"):
+            txt += f" · bez zmian od {time.strftime('%d.%m %H:%M', time.localtime(pub['since']))}"
+        rows.append(["Publiczny IP", txt, False])
+    else:
+        rows.append(["Publiczny IP", "nie udało się sprawdzić", False])
+
+    route = st.get("route")
+    if route:
+        # pierwszy odpowiadający węzeł za routerem: adres prywatny/100.64 = CGNAT, publiczny = brak CGNAT
+        first = next((h for h in route[1:] if h), None)
+        if not first:
+            cg = "nie wiadomo (węzły dostawcy nie odpowiadają)"
+        else:
+            a = ipaddress.ip_address(first[0])
+            if a in SHARED:
+                cg = f"TAK: dostawca używa adresów współdzielonych ({first[0]} z puli 100.64/10)"
+            elif a.is_private:
+                cg = f"prawdopodobnie TAK: za routerem sieć prywatna dostawcy ({first[0]})"
+            else:
+                cg = f"nie: za routerem od razu publiczny węzeł dostawcy ({first[0]})"
+        rows.append(["CGNAT", cg, False])
+        rows.append(["Trasa do 1.1.1.1", " → ".join(f"{h[0]} ({h[1]} ms)" if h else "?" for h in route), False])
+    return rows, event
+
+
+# ---------------------------------------------------------------- producenci urządzeń
+SUFFIX = re.compile(r"\s+(co\.?|inc\.?|ltd\.?|corporation|corp\.?|gmbh|llc|limited|technologies|technology|"
+                    r"electronics|international|intl\.?|s\.?a\.?|ag|b\.?v\.?)$", re.I)
+
+
+def short_vendor(v):
+    v = re.split(r",|\(", v)[0].strip()
+    for _ in range(3):
+        v = SUFFIX.sub("", v).strip()
+    return v[:32]
+
+
+def vendors(st):
+    """MAC -> producent dla urządzeń widzianych przez ESP32 (bez losowych MAC-ów telefonów).
+    Plik OUI czytany tylko, gdy pojawi się nowy MAC; wyniki trzymane w stanie (RAM)."""
+    known = st.setdefault("vendors", {})
+    try:
+        with urllib.request.urlopen(ESP_URL + "/netmon/status", timeout=8) as f:
+            macs = [h["mac"] for h in json.load(f)["hosts"]]
+    except Exception:
+        macs = list(known)
+    need = [m for m in macs if m not in known and not int(m[:2], 16) & 2]
+    if need and os.path.exists(OUI_FILE):
+        want = {m.replace(":", "")[:6].upper() for m in need}
+        found = {}
+        with open(OUI_FILE, encoding="utf-8", errors="replace", newline="") as f:
+            for row in csv.reader(f):
+                if len(row) > 2 and row[1] in want:
+                    found[row[1]] = short_vendor(row[2])
+        for m in need:
+            known[m] = found.get(m.replace(":", "")[:6].upper(), "")
+    return {m: known[m] for m in macs if known.get(m)}
+
+
+# ---------------------------------------------------------------- ESP32
+def post_esp(data):
+    req = urllib.request.Request(ESP_URL + "/netmon/pi", method="POST", data=json.dumps(data).encode(),
+                                 headers={"Content-Type": "application/json", "X-Netmon": "1"})
+    try:
+        with urllib.request.urlopen(req, timeout=8) as f:
+            return f.status == 200
+    except Exception:
+        return False
+
+
+def router_ok():
+    r = sh("ip", "route", "show", "default").split()
+    if "via" not in r:
+        return False
+    gw = r[r.index("via") + 1]
+    return subprocess.run(["ping", "-c1", "-W2", gw], capture_output=True).returncode == 0
+
+
+def reset_esp():
+    """Restart przez USB (linie DTR/RTS układu auto-resetu), bez wchodzenia w tryb programowania."""
+    import serial
+    if not os.path.exists(ESP_PORT):
+        return "brak ESP32 na " + ESP_PORT
+    lock = open("/run/lock/esp32.lock", "w")
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        return "port zajęty (trwa wgrywanie?), pomijam"
+    s = serial.Serial()
+    s.port, s.baudrate = ESP_PORT, 115200
+    s.dtr = s.rts = True                  # oba włączone = stan spoczynku
+    s.open()
+    a = termios.tcgetattr(s.fd)
+    a[2] &= ~termios.HUPCL
+    termios.tcsetattr(s.fd, termios.TCSANOW, a)
+    s.dtr = False                         # DTR wył. + RTS wł. = EN w stanie niskim = reset
+    time.sleep(0.15)
+    s.dtr = True
+    s.close()
+    return None
+
+
+def main():
+    os.makedirs(STATE_DIR, exist_ok=True)
+    try:
+        st = json.load(open(STATE_FILE))
+    except Exception:
+        st = {}
+    data = collect(st)
+    data["vendors"] = vendors(st)
+    data["net"], event = netinfo(st)
+    if event:
+        data["event"] = event
+    if "--print" in sys.argv:
+        print(json.dumps(data, ensure_ascii=False, indent=1))
+        return
+
+    if post_esp(data):
+        if st.get("fails", 0) >= ESP_FAILS or st.get("streak"):
+            print("ESP32 znowu odpowiada")
+        st["fails"] = st["streak"] = 0
+    elif not router_ok():
+        print("ESP32 nie odpowiada, ale router też nie (problem z siecią Pi), nie liczę")
+    else:
+        st["fails"] = st.get("fails", 0) + 1
+        print(f"ESP32 nie odpowiada ({st['fails']} min z rzędu)")
+        now = time.time()
+        if (st["fails"] >= ESP_FAILS and now - st.get("last_reset", 0) > RESET_GAP
+                and st.get("streak", 0) < MAX_STREAK):
+            err = reset_esp()
+            if err:
+                print("Restart ESP32 nieudany: " + err)
+            else:
+                st["last_reset"], st["fails"] = now, 0
+                st["resets"] = st.get("resets", 0) + 1
+                st["streak"] = st.get("streak", 0) + 1
+                print(f"ESP32 zrestartowane przez USB (restart nr {st['streak']} z rzędu)")
+                if st["streak"] >= MAX_STREAK:
+                    print("Restarty nie pomagają: wstrzymuję do czasu, aż ESP32 odpowie "
+                          "(zmienił się jego adres IP? Wi-Fi?)")
+    tmp = STATE_FILE + ".tmp"
+    json.dump(st, open(tmp, "w"))
+    os.replace(tmp, STATE_FILE)
+
+
+if __name__ == "__main__":
+    main()

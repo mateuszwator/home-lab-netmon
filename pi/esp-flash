@@ -1,0 +1,12 @@
+#!/usr/bin/env bash
+# Wgrywa program na ESP32 podłączone do USB Raspberry Pi.
+# Zapisuje tylko aplikację (adres 0x10000), więc ustawienia zapisane w ESP32 (nazwy urządzeń) zostają.
+# Użycie: esp-flash [plik.bin]
+set -euo pipefail
+BIN="${1:-$HOME/esp32-netmon/esp32-netmon.ino.bin}"
+PORT="${ESP_PORT:-/dev/ttyUSB0}"
+[ -f "$BIN" ] || { echo "Brak pliku: $BIN"; exit 1; }
+[ -e "$PORT" ] || { echo "Brak ESP32 na $PORT (podłączone do USB Pi?)"; exit 1; }
+exec 9>/run/lock/esp32.lock            # blokada: pi-status nie zrestartuje ESP32 w trakcie wgrywania
+flock -w 60 9 || { echo "Port zajęty"; exit 1; }
+"$HOME/esptool-venv/bin/esptool" --chip esp32 --port "$PORT" --baud 460800 write-flash 0x10000 "$BIN"

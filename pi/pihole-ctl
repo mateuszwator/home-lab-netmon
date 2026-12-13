@@ -1,0 +1,107 @@
+#!/usr/bin/env python3
+"""Pomocnik panelu: wstrzymanie / wznowienie blokowania Pi-hole jednym przyciskiem.
+
+Słucha tylko na 127.0.0.1:8099, więc z sieci domowej jest niedostępny. Z zewnątrz można go
+wywołać wyłącznie przez Tailscale serve (https://<pi>.<tailnet>.ts.net/pihole-ctl/...), czyli z Twoich urządzeń.
+  GET  /status            -> {"blocking": "enabled"|"disabled", "timer": sekundy|null}
+  POST /pause?s=300       -> wstrzymaj na 5 min (dozwolone: 300, 1800, 3600)
+  POST /resume            -> wznów blokowanie
+POST wymaga nagłówka X-Netmon: 1 (obca strona w przeglądarce nie może go wysłać).
+Do API Pi-hole loguje się hasłem aplikacji z ~/.config/pihole-app-password.
+"""
+import json, os, threading, time, urllib.error, urllib.request
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.parse import parse_qs, urlparse
+
+PW_FILE = os.path.expanduser("~/.config/pihole-app-password")
+API     = "http://127.0.0.1/api"
+ALLOWED = {300, 1800, 3600}
+
+lock  = threading.Lock()
+sid   = None
+cache = (0.0, None)          # (czas, odpowiedź) – status najwyżej co 3 s
+
+
+def call(method, path, body=None):
+    hdr = {"Content-Type": "application/json"}
+    if sid:
+        hdr["X-FTL-SID"] = sid
+    req = urllib.request.Request(API + path, method=method, headers=hdr,
+                                 data=json.dumps(body).encode() if body is not None else None)
+    with urllib.request.urlopen(req, timeout=10) as f:
+        t = f.read()
+        return json.loads(t) if t else {}
+
+
+def api(method, path, body=None):
+    """Jedna sesja trzymana w pamięci; po wygaśnięciu (401) logowanie od nowa."""
+    global sid
+    with lock:
+        for attempt in (1, 2):
+            if not sid:
+                pw = open(PW_FILE).read().strip()
+                sid = None
+                sid = call("POST", "/auth", {"password": pw})["session"]["sid"]
+            try:
+                return call(method, path, body)
+            except urllib.error.HTTPError as e:
+                if e.code == 401 and attempt == 1:
+                    sid = None
+                    continue
+                raise
+
+
+def status():
+    global cache
+    if time.time() - cache[0] < 3 and cache[1]:
+        return cache[1]
+    r = api("GET", "/dns/blocking")
+    res = {"blocking": r.get("blocking"), "timer": r.get("timer")}
+    cache = (time.time(), res)
+    return res
+
+
+class H(BaseHTTPRequestHandler):
+    def send(self, code, obj):
+        b = json.dumps(obj).encode()
+        self.send_response(code)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("Content-Length", str(len(b)))
+        self.end_headers()
+        self.wfile.write(b)
+
+    def do_GET(self):
+        if urlparse(self.path).path != "/status":
+            return self.send(404, {"ok": False})
+        try:
+            self.send(200, status())
+        except Exception as e:
+            self.send(502, {"ok": False, "err": e.__class__.__name__})
+
+    def do_POST(self):
+        global cache
+        if self.headers.get("X-Netmon") != "1":
+            return self.send(400, {"ok": False})
+        u = urlparse(self.path)
+        try:
+            if u.path == "/pause":
+                s = int(parse_qs(u.query).get("s", ["0"])[0])
+                if s not in ALLOWED:
+                    return self.send(400, {"ok": False})
+                api("POST", "/dns/blocking", {"blocking": False, "timer": s})
+            elif u.path == "/resume":
+                api("POST", "/dns/blocking", {"blocking": True, "timer": None})
+            else:
+                return self.send(404, {"ok": False})
+            cache = (0.0, None)
+            self.send(200, status())
+        except Exception as e:
+            self.send(502, {"ok": False, "err": e.__class__.__name__})
+
+    def log_message(self, *a):          # bez logów (karta SD, prywatność)
+        pass
+
+
+if __name__ == "__main__":
+    ThreadingHTTPServer(("127.0.0.1", 8099), H).serve_forever()
