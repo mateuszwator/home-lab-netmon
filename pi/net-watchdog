@@ -1,0 +1,51 @@
+#!/usr/bin/env bash
+# Strażnik usług Pi (co minutę, timer systemd, jako root). Sprzętowy watchdog restartuje Pi
+# przy zawieszeniu systemu; ten skrypt łapie przypadki, gdy system żyje, a usługa nie:
+#  1. Pi-hole nie odpowiada lokalnie (pi.hole) 3 razy z rzędu  -> restart pihole-FTL
+#  2. Pi-hole odpowiada, ale nie rozwiązuje nazw z internetu, choć internet działa (ping 1.1.1.1)
+#     3 razy z rzędu -> restart unbound
+#  3. brak routera przez 5 min -> ponowne połączenie kabla (nmcli)
+# Każda naprawa najwyżej raz na 10 min. Stan w /run (RAM). Ręcznie: sudo net-watchdog --dry
+set -u
+DRY=${1:-}
+S=${NW_STATE:-/run/net-watchdog}; mkdir -p "$S"
+GW=192.168.1.1          # adres routera
+get() { cat "$S/$1" 2>/dev/null || echo 0; }
+put() { echo "$2" > "$S/$1"; }
+now=$(date +%s)
+
+fix() {   # fix <nazwa> <polecenie...>
+  local name=$1; shift
+  if [ $((now - $(get "last_$name"))) -lt 600 ]; then echo "<4>$name: naprawa była niedawno, czekam"; return; fi
+  put "last_$name" "$now"
+  echo "<4>NAPRAWA $name: $*"
+  [ "$DRY" = --dry ] || "$@"
+}
+
+count() { # count <klucz> ok|fail -> zwraca licznik porażek
+  if [ "$2" = ok ]; then put "$1" 0; echo 0; else local n=$(( $(get "$1") + 1 )); put "$1" $n; echo $n; fi
+}
+
+dnsq() { dig +time=2 +tries=1 +short "@127.0.0.1" "$1" A 2>/dev/null | grep -qE '^[0-9.]+$'; }
+
+# 3. sieć
+if ping -c1 -W2 $GW >/dev/null 2>&1; then gwf=$(count gw ok); else gwf=$(count gw fail); fi
+[ "$DRY" = --dry ] && echo "router: porażek z rzędu $gwf"
+if [ "$gwf" -ge 5 ]; then
+  fix network nmcli con up netplan-eth0
+  exit 0                                  # bez sieci nie ma sensu sprawdzać DNS
+fi
+
+# 1. Pi-hole lokalnie
+if dnsq pi.hole; then lf=$(count ftl ok); else lf=$(count ftl fail); fi
+[ "$DRY" = --dry ] && echo "Pi-hole lokalnie: porażek z rzędu $lf"
+if [ "$lf" -ge 3 ]; then fix pihole-FTL systemctl restart pihole-FTL; exit 0; fi
+[ "$lf" -gt 0 ] && exit 0
+
+# 2. rozwiązywanie nazw z internetu (tylko gdy internet działa)
+if dnsq one.one.one.one || dnsq google.com; then uf=$(count up ok)
+elif ping -c1 -W2 1.1.1.1 >/dev/null 2>&1; then uf=$(count up fail)
+else uf=$(count up ok); [ "$DRY" = --dry ] && echo "internet nie działa: to nie wina Pi, nic nie robię"; fi
+[ "$DRY" = --dry ] && echo "DNS z internetu: porażek z rzędu $uf"
+if [ "$uf" -ge 3 ]; then fix unbound systemctl restart unbound; fi
+exit 0
