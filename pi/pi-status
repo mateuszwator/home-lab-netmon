@@ -153,6 +153,16 @@ def collect(st):
         upd += " · czeka na restart (nastąpi w nocy o 4:30)"
     rows.append(["Aktualizacje", upd, False])
 
+    # kopia zapasowa na pendrive (pi-backup, co niedzielę): "czas OK|FAIL opis"
+    try:
+        ts, res, msg = open("/var/lib/pi-backup/status").read().strip().split(" ", 2)
+        age = time.time() - int(ts)
+        when = time.strftime("%d.%m %H:%M", time.localtime(int(ts)))
+        rows.append(["Kopia zapasowa", f"{when} · {'OK' if res == 'OK' else 'BŁĄD'}: {msg}",
+                     res != "OK" or age > 8 * 86400])
+    except (OSError, ValueError):
+        pass
+
     if st.get("resets"):
         rows.append(["ESP32 restartowane przez Pi", f"{st['resets']} raz(y), ostatnio {hhmm(st['last_reset'])}", False])
 
@@ -379,32 +389,32 @@ def main():
 
     if post_esp(data):
         if st.get("fails", 0) >= ESP_FAILS or st.get("streak"):
-            print("ESP32 znowu odpowiada")
+            print("<4>ESP32 znowu odpowiada")
         st["fails"] = st["streak"] = 0
         st.pop("unreach_since", None)
         st.pop("alive_seen", None)
     elif not router_ok():
-        print("ESP32 nie odpowiada, ale router też nie (problem z siecią Pi), nie liczę")
+        print("<4>ESP32 nie odpowiada, ale router też nie (problem z siecią Pi), nie liczę")
     else:
         st["fails"] = st.get("fails", 0) + 1
         st.setdefault("unreach_since", time.time())
-        print(f"ESP32 nie odpowiada ({st['fails']} min z rzędu)")
+        print(f"<4>ESP32 nie odpowiada ({st['fails']} min z rzędu)")
         now = time.time()
         if (st["fails"] >= ESP_FAILS and now - st.get("last_reset", 0) > RESET_GAP
                 and st.get("streak", 0) < MAX_STREAK):
             err = reset_esp()
             if err == ALIVE:
                 st["alive_seen"] = True
-                print("ESP32 działa (odpowiada przez USB): problem z siecią między Pi a ESP32, nie restartuję")
+                print("<4>ESP32 działa (odpowiada przez USB): problem z siecią między Pi a ESP32, nie restartuję")
             elif err:
-                print("Restart ESP32 nieudany: " + err)
+                print("<4>Restart ESP32 nieudany: " + err)
             else:
                 st["last_reset"], st["fails"] = now, 0
                 st["resets"] = st.get("resets", 0) + 1
                 st["streak"] = st.get("streak", 0) + 1
-                print(f"ESP32 zrestartowane przez USB (restart nr {st['streak']} z rzędu)")
+                print(f"<4>ESP32 zrestartowane przez USB (restart nr {st['streak']} z rzędu)")
                 if st["streak"] >= MAX_STREAK:
-                    print("Restarty nie pomagają: wstrzymuję do czasu, aż ESP32 odpowie "
+                    print("<4>Restarty nie pomagają: wstrzymuję do czasu, aż ESP32 odpowie "
                           "(zmienił się jego adres IP? Wi-Fi?)")
     tmp = STATE_FILE + ".tmp"
     json.dump(st, open(tmp, "w"))

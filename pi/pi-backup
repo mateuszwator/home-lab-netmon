@@ -1,0 +1,81 @@
+#!/usr/bin/env bash
+# Kopia zapasowa Pi na pendrive (uruchamia root: timer co tydzień albo ręcznie).
+#   pi-backup          klon systemu na pendrive (tylko zmienione pliki) + archiwum ustawień
+#   pi-backup --init   przygotowanie pendrive'a (USUWA z niego wszystko)
+# Pendrive po klonowaniu jest uruchamialny: gdy karta SD padnie, wyjmij ją, Pi wystartuje z pendrive'a.
+# Na partycji BACKBOOT (FAT, czytelna w Windows) w katalogu "kopie" leżą archiwa ustawień (8 ostatnich).
+set -euo pipefail
+. /etc/pi-backup.conf                       # DEV=/dev/disk/by-id/usb-...
+STATE=/var/lib/pi-backup; MB=/mnt/pi-backup-boot; MR=/mnt/pi-backup-root; TMP=/run/pi-backup; KEEP=8
+mkdir -p "$STATE" "$MB" "$MR" "$TMP"
+t0=$(date +%s)
+
+status() { echo "$(date +%s) $1 $2" > "$STATE/status"; }
+fail()   { echo "<3>BŁĄD: $*"; status FAIL "$*"; exit 1; }
+cleanup() { mountpoint -q "$MB" && umount "$MB"; mountpoint -q "$MR" && umount "$MR"; rm -rf "$TMP"; }
+trap cleanup EXIT
+
+[ -b "$DEV" ] || fail "brak pendrive'a ($DEV)"
+REAL=$(readlink -f "$DEV")
+case "$REAL" in /dev/sd?) ;; *) fail "$DEV wskazuje na $REAL, a nie na pendrive (sdX)";; esac
+P1="$DEV-part1"; P2="$DEV-part2"
+ROOTDEV=$(readlink -f "$(findmnt -no SOURCE /)")
+case "$ROOTDEV" in "$REAL"*) echo "System działa z pendrive'a (klon), kopii nie robię."; exit 0;; esac
+
+if [ "${1:-}" = "--init" ]; then
+  lsblk -o NAME,SIZE,MODEL,LABEL "$REAL"
+  if [ "${2:-}" != "--yes" ]; then
+    read -r -p "Wszystko na $REAL zostanie USUNIĘTE. Wpisz TAK: " ok
+    [ "$ok" = TAK ] || { echo "Przerwano."; exit 1; }
+  fi
+  for p in "$REAL"?*; do umount "$p" 2>/dev/null || true; done
+  wipefs -aq "$REAL"
+  printf 'label: dos\n,512M,c\n,,83\n' | sfdisk -q "$REAL"
+  partprobe "$REAL" 2>/dev/null || true; udevadm settle; sleep 2
+  mkfs.vfat -F 32 -n BACKBOOT "$P1" >/dev/null
+  mkfs.ext4 -F -q -L BACKROOT "$P2"
+  echo "OK: pendrive przygotowany ($(sfdisk --disk-id "$REAL"))"
+  status OK "pendrive przygotowany, brak kopii"
+  exit 0
+fi
+
+blkid -o value -s LABEL "$P2" 2>/dev/null | grep -qx BACKROOT || fail "pendrive nieprzygotowany (sudo pi-backup --init)"
+mount "$P2" "$MR"; mount "$P1" "$MB"
+
+# 1. spójne kopie baz Pi-hole (zapisywane w trakcie pracy)
+for db in gravity pihole-FTL; do
+  pihole-FTL sqlite3 "/etc/pihole/$db.db" ".backup '$TMP/$db.db'" || fail "kopia bazy $db"
+done
+
+# 2. klon systemu (tylko zmiany; -x = bez /proc, /sys, /run, /boot/firmware itp.)
+rsync -aHAXx --delete --numeric-ids \
+  --exclude=/etc/pihole/gravity.db --exclude=/etc/pihole/pihole-FTL.db \
+  --exclude='/var/cache/apt/archives/*.deb' --exclude='/home/*/.cache' --exclude=/lost+found \
+  / "$MR/" || [ $? -eq 24 ] || fail "rsync systemu"
+install -o pihole -g pihole -m 640 "$TMP/gravity.db" "$TMP/pihole-FTL.db" "$MR/etc/pihole/"
+rsync -rt --delete --modify-window=2 --exclude=/kopie /boot/firmware/ "$MB/" || fail "rsync /boot/firmware"
+
+# 3. klon wskazuje na partycje pendrive'a (inaczej przy włożonej karcie mógłby użyć jej partycji)
+OLD=$(findmnt -no PARTUUID / | sed 's/-0*2$//')
+NEW=$(sfdisk --disk-id "$REAL" | sed 's/^0x//')
+sed -i "s/PARTUUID=$OLD-/PARTUUID=$NEW-/g" "$MR/etc/fstab" "$MB/cmdline.txt"
+echo "UWAGA: ten system działa z KLONU na pendrivie (kopia z $(date '+%d.%m.%Y %H:%M')). Karta SD padła?" > "$MR/etc/motd"
+
+# 4. archiwum ustawień (Pi-hole Teleporter + konfiguracja + skrypty)
+mkdir -p "$MB/kopie"
+name="pi-config-$(date +%Y%m%d-%H%M)"
+# UWAGA: "pihole-FTL --teleporter PLIK" to WCZYTANIE archiwum; eksport = bez argumentu, do bieżącego katalogu
+( cd "$TMP" && pihole-FTL --teleporter >/dev/null 2>&1 && f=$(ls -1t "$TMP"/*.zip | head -1) && mv "$f" "$TMP/pihole-teleporter.zip" ) \
+  || echo "<4>Teleporter nieudany, pomijam"
+tar czf "$MB/kopie/$name.tar.gz" --ignore-failed-read -C / \
+  etc/pihole/pihole.toml etc/unbound/unbound.conf.d etc/ufw etc/netplan etc/NetworkManager/system-connections \
+  etc/systemd/system etc/systemd/journald.conf.d etc/apt/apt.conf.d etc/sysctl.d etc/udev/rules.d etc/pi-backup.conf \
+  etc/ssh/sshd_config.d boot/firmware/config.txt boot/firmware/cmdline.txt usr/local/bin usr/local/sbin \
+  home/pi/bin home/pi/.config var/lib/tailscale \
+  -C "$TMP" pihole-teleporter.zip 2>/dev/null || [ $? -eq 1 ] || fail "archiwum ustawień"
+ls -1t "$MB"/kopie/pi-config-*.tar.gz | tail -n +$((KEEP + 1)) | xargs -r rm -f
+
+sync
+used=$(df -h --output=used "$MR" | tail -1 | tr -d ' ')
+status OK "klon ${used} + ustawienia, $(( $(date +%s) - t0 )) s"
+echo "OK: kopia gotowa (klon ${used}, $(( $(date +%s) - t0 )) s)"
