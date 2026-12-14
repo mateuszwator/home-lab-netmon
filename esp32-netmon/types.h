@@ -20,6 +20,9 @@ struct Host {
   uint32_t  firstSeenMs = 0, lastSeenMs = 0, sinceMs = 0;
   uint16_t  port = 0;           // usługa do sprawdzania (np. 3389 = pulpit zdalny)
   int8_t    portUp = -1;        // -1 nie sprawdzano, 0 zamknięty, 1 otwarty
+  bool      unseen = false;     // przywrócone z pamięci po starcie ESP32, jeszcze nie widziane w sieci
+  uint32_t  savedIp = 0;        // ostatni IP zapisany w pamięci (klucz "i<id>")
+  bool      proxied = false;    // ostatnio widziane przez wzmacniacz (pod jego zastępczym MAC-iem)
 };
 
 // Partia zapytań ARP (wykonywana w wątku TCP/IP)

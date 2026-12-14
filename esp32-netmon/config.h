@@ -17,8 +17,7 @@ struct KnownDevice {
 
 static const KnownDevice KNOWN_DEVICES[] = {
   {"AA:BB:CC:00:00:01", "PC",                   true,  false, 3389},
-  {"AA:BB:CC:00:00:02", "Raspberry Pi (Wi-Fi)", false, true,  0},
-  {"AA:BB:CC:00:00:03", "Raspberry Pi (kabel)", false, true,  0},
+  {"AA:BB:CC:00:00:03", "Raspberry Pi",         false, true,  0},
 };
 
 // Raspberry Pi z Pi-hole: test DNS idzie na aktualny IP urządzenia z tymi MAC-ami.
@@ -52,7 +51,11 @@ static const IPAddress INET_IP(1, 1, 1, 1);        // test internetu (ping)
 #define MAX_OUTAGES       30          // ile ostatnich przerw pamiętać (zapisywane w ESP32, przeżywają restart)
 #define HIST_STEP_S       300         // wykres opóźnienia internetu: przedziały po 5 min...
 #define HIST_SLOTS        288         // ...288 przedziałów = 24 h (tylko w RAM, znika po restarcie)
-#define PI_STALE_S        180         // stan Raspberry Pi starszy niż tyle = "brak danych"
+#define WIFI_BSSID        ""   // MAC punktu dostępu, z którym ESP32 ma się łączyć (np. router obok), "" = najsilniejszy
+#define ROAM_CHECK_MS    300000UL    // co ile sprawdzać, czy jest silniejszy punkt dostępu (tylko przy słabym sygnale)
+#define ROAM_RSSI         -75         // słabszy sygnał niż tyle dBm = szukaj lepszego punktu
+#define ROAM_MARGIN       10          // przełącz, gdy inny punkt tej sieci jest silniejszy o tyle dBm
+#define PI_STALE_S        180        // stan Raspberry Pi starszy niż tyle = "brak danych"
 
 #define TZ_INFO "CET-1CEST,M3.5.0,M10.5.0/3"   // czas polski
 

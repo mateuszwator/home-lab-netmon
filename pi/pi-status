@@ -248,10 +248,11 @@ def netinfo(st):
 
     route = st.get("route")
     if route:
-        # pierwszy odpowiadający węzeł za routerem: adres prywatny/100.64 = CGNAT, publiczny = brak CGNAT
-        first = next((h for h in route[1:] if h), None)
+        # węzeł zaraz za routerem: adres prywatny/100.64 = CGNAT, publiczny = brak CGNAT.
+        # Gdy milczy, nic nie wiadomo (wtedy pewność daje tylko adres WAN routera).
+        first = route[1] if len(route) > 1 else None
         if not first:
-            cg = "nie wiadomo (węzły dostawcy nie odpowiadają)"
+            cg = "nie wiadomo (węzeł zaraz za routerem nie odpowiada); pewność daje adres WAN w panelu routera"
         else:
             a = ipaddress.ip_address(first[0])
             if a in SHARED:
@@ -318,8 +319,13 @@ def router_ok():
     return subprocess.run(["ping", "-c1", "-W2", gw], capture_output=True).returncode == 0
 
 
+ALIVE = "alive"
+
+
 def reset_esp():
-    """Restart przez USB (linie DTR/RTS układu auto-resetu), bez wchodzenia w tryb programowania."""
+    """Restart przez USB (linie DTR/RTS układu auto-resetu), bez wchodzenia w tryb programowania.
+    Najpierw pyta ESP32 przez USB ("ping" -> "pong"): jeśli odpowiada, to ESP32 działa, a zawiodła
+    sieć między Pi i ESP32 (np. wzmacniacz Wi-Fi). Wtedy restart nic nie da, a kasowałby listę urządzeń."""
     import serial
     if not os.path.exists(ESP_PORT):
         return "brak ESP32 na " + ESP_PORT
@@ -329,12 +335,20 @@ def reset_esp():
     except OSError:
         return "port zajęty (trwa wgrywanie?), pomijam"
     s = serial.Serial()
-    s.port, s.baudrate = ESP_PORT, 115200
+    s.port, s.baudrate, s.timeout = ESP_PORT, 115200, 0.3
     s.dtr = s.rts = True                  # oba włączone = stan spoczynku
     s.open()
     a = termios.tcgetattr(s.fd)
     a[2] &= ~termios.HUPCL
     termios.tcsetattr(s.fd, termios.TCSANOW, a)
+    s.reset_input_buffer()
+    s.write(b"ping\n")
+    buf, end = b"", time.time() + 4
+    while time.time() < end and b"pong" not in buf:
+        buf = (buf + s.read(512))[-4096:]
+    if b"pong" in buf:
+        s.close()
+        return ALIVE
     s.dtr = False                         # DTR wył. + RTS wł. = EN w stanie niskim = reset
     time.sleep(0.15)
     s.dtr = True
@@ -357,20 +371,32 @@ def main():
         print(json.dumps(data, ensure_ascii=False, indent=1))
         return
 
+    # po przerwie w łączności: zgłoś ją na panelu (dochodzi dopiero, gdy łączność wróci)
+    if st.get("unreach_since") and time.time() - st["unreach_since"] >= 120:
+        msg = ("nie mogło połączyć się z ESP32 przez sieć od " + time.strftime("%H:%M", time.localtime(st["unreach_since"]))
+               + (" (ESP32 działało, odpowiadało przez USB)" if st.get("alive_seen") else ""))
+        data["event"] = (data["event"] + "; " + msg) if data.get("event") else msg
+
     if post_esp(data):
         if st.get("fails", 0) >= ESP_FAILS or st.get("streak"):
             print("ESP32 znowu odpowiada")
         st["fails"] = st["streak"] = 0
+        st.pop("unreach_since", None)
+        st.pop("alive_seen", None)
     elif not router_ok():
         print("ESP32 nie odpowiada, ale router też nie (problem z siecią Pi), nie liczę")
     else:
         st["fails"] = st.get("fails", 0) + 1
+        st.setdefault("unreach_since", time.time())
         print(f"ESP32 nie odpowiada ({st['fails']} min z rzędu)")
         now = time.time()
         if (st["fails"] >= ESP_FAILS and now - st.get("last_reset", 0) > RESET_GAP
                 and st.get("streak", 0) < MAX_STREAK):
             err = reset_esp()
-            if err:
+            if err == ALIVE:
+                st["alive_seen"] = True
+                print("ESP32 działa (odpowiada przez USB): problem z siecią między Pi a ESP32, nie restartuję")
+            elif err:
                 print("Restart ESP32 nieudany: " + err)
             else:
                 st["last_reset"], st["fails"] = now, 0

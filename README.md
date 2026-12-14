@@ -13,11 +13,17 @@ Home network monitor on an ESP32, with a Raspberry Pi companion. The setup is bu
 - Wake-on-LAN with two-stage status: "host is on the network" → "service is ready".
 - Gateway MAC spoofing alert (ARP spoofing detection): the gateway's MAC is learned, and repeated mismatches raise an alarm.
 - Shows status data pushed by the Raspberry Pi.
+- Named devices persist across reboots (stored in NVS with their last IP), so Wake-on-LAN works even if the PC is off when the ESP32 starts.
+- Wi-Fi repeater handling: repeaters that use MAC-NAT (one proxy MAC for every client behind them) are detected automatically, and devices behind them are matched by IP.
+- Wi-Fi roaming: sticks to a preferred access point (BSSID) or the strongest one, and logs access point changes.
+- Wi-Fi survey on the dashboard: nearby networks, channels and signal quality.
 
 ## Raspberry Pi scripts (`pi/`, Python / Bash)
-- `pi-status`: runs every minute from a systemd timer. Collects Pi health (temperature, throttling, services, Pi-hole stats, public IP / CGNAT detection), pushes it to the ESP32 and acts as a watchdog that resets the ESP32 over USB serial.
+- `pi-status`: runs every minute from a systemd timer. Collects Pi health (temperature, throttling, services, Pi-hole stats, public IP / CGNAT detection) and pushes it to the ESP32. It is also a watchdog: before resetting the ESP32 over USB it sends `ping` over serial, and if the board answers `pong`, the problem is the network path and the board is left alone.
 - `pihole-ctl`: small localhost-only HTTP helper to pause/resume Pi-hole blocking from the dashboard (reachable only through the VPN reverse proxy).
 - `esp-flash`, `esp-log`: flash firmware and read logs of the ESP32 connected to the Pi's USB (DTR/RTS handling so opening the port does not reset the board).
+- `dhcp-enable.sh`, `dhcp-disable.sh`: move DHCP from the ISP router to Pi-hole (static IP for the Pi, reservations, firewall rule) and roll it back.
+- `leds-setup.sh`: Pi LEDs off at night (systemd timer), Ethernet port LEDs off.
 
 ## Stack
 ESP32, Raspberry Pi 4 (Debian), Pi-hole + Unbound (recursive DNSSEC resolver), Tailscale, systemd, UFW.

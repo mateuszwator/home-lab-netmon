@@ -42,6 +42,9 @@ svg{display:block;width:100%;height:90px;border:1px solid #888}
 <p id="msg"></p>
 <h4>Zdarzenia</h4>
 <table><tbody id="ev"></tbody></table>
+<details><summary>Wi-Fi w okolicy (diagnostyka)</summary>
+<p><button onclick="wscan()">Skanuj</button> <small>ok. 3 s; ESP32 widzi tylko pasmo 2,4 GHz</small></p>
+<p id="wsi"></p><table><tbody id="ws"></tbody></table></details>
 <p><small id="esp"></small></p>
 <script>
 const $=id=>document.getElementById(id);
@@ -89,18 +92,18 @@ function render(){
     let st,btn='';
     if(d.wake.id==h.id)st=d.wake.net?'działa w sieci, czekam na: '+esc(h.portName||'')+' ('+d.wake.elapsed+' s)':'budzę... ('+d.wake.elapsed+' s)';
     else if(h.online)st='<span class="ok">włączony</span>'+(h.port?' · '+svc(h):'');
-    else{st='wyłączony od '+dur(h.since);btn='<span class="r"><button onclick="wake(\''+h.id+'\')">Obudź</button></span>'}
+    else{st=h.unseen?'wyłączony':'wyłączony od '+dur(h.since);btn='<span class="r"><button onclick="wake(\''+h.id+'\')">Obudź</button></span>'}
     return '<p>'+btn+'<b>'+esc(h.name||h.ip)+'</b><br>'+st+'</p>';
   }).join('');
   const hs=d.hosts.slice().sort((a,b)=>(!!b.name-!!a.name)||(b.online-a.online)||
-    (+a.ip.split('.')[3])-(+b.ip.split('.')[3]));
+    (+a.ip.split('.')[3]||0)-(+b.ip.split('.')[3]||0));
   $('hh').textContent='Urządzenia ('+hs.filter(h=>h.online).length+' online z '+hs.length+')';
   $('hosts').innerHTML=hs.map(h=>{
     const name=h.name?esc(h.name):'<i>bez nazwy</i>';
     const v=vend[h.mac];
-    const info=esc(h.ip)+'<br>'+esc(h.mac)+(h.rnd?' (losowy)':'')+(h.shared?' (za wzmacniaczem)':'')+(v?'<br>'+esc(v):'');
+    const info=(h.ip?esc(h.ip)+'<br>':'')+esc(h.mac)+(h.rnd?' (losowy)':'')+(h.shared?' (za wzmacniaczem)':'')+(v?'<br>'+esc(v):'');
     let st=h.online?'online':(h.alerts?'<span class="bad">offline</span>':'offline');
-    st+='<br><small>od '+dur(h.since)+'</small>';
+    st+='<br><small>'+(h.unseen&&!h.online?'nie widziany od startu ESP32':'od '+dur(h.since))+'</small>';
     if(svc(h))st+='<br><small>'+svc(h)+'</small>';
     let act='';
     if(h.wake){const busy=d.wake.id==h.id;
@@ -153,6 +156,22 @@ async function loadHist(){
   $('out').innerHTML='<tr><th>Przerwa</th><th>Długość</th><th>Co</th></tr>'+(H.outages.map(o=>
     '<tr><td class="nw">'+(o.s?dm(o.s):'?')+'</td><td class="nw">'+dur(o.d)+'</td><td>'+esc(o.n)+'</td></tr>').join('')
     ||'<tr><td colspan="3">brak przerw</td></tr>');
+}
+// Skan Wi-Fi: nasze punkty dostępu (ta sama nazwa sieci) na górze, potem obce wg siły sygnału
+function q(r){return r>=-60?'<span class="ok">dobry</span>':r>=-70?'średni':r>=-78?'<span class="bad">słaby</span>':'<span class="bad">bardzo słaby</span>'}
+async function wscan(){
+  $('wsi').textContent='skanowanie...';
+  let W;try{W=await (await fetch('netmon/wifiscan',{cache:'no-store'})).json()}catch(e){$('wsi').textContent='błąd';return}
+  const own=D&&D.hosts?Object.fromEntries(D.hosts.filter(h=>h.name).map(h=>[h.mac.toLowerCase(),h.name])):{};
+  const ssid=(W.nets.find(n=>n.bssid==W.bssid)||{}).ssid;
+  const ns=W.nets.sort((a,b)=>((b.ssid==ssid)-(a.ssid==ssid))||(b.rssi-a.rssi));
+  const per={};for(const n of W.nets)per[n.ch]=(per[n.ch]||0)+1;
+  $('wsi').innerHTML='ESP32 na kanale '+W.ch+'. Sieci na kanałach: '+Object.keys(per).sort((a,b)=>a-b).map(c=>c+': '+per[c]).join(', ')+
+    '<br><small>Najmniej zakłóceń dają kanały 1, 6 i 11 z małą liczbą sieci.</small>';
+  $('ws').innerHTML='<tr><th>Sieć</th><th>Kanał</th><th>Sygnał</th></tr>'+ns.map(n=>{
+    const me=n.bssid==W.bssid,nm=own[n.bssid.toLowerCase()];
+    return '<tr><td>'+(n.ssid==ssid?'<b>'+esc(n.ssid)+'</b>':esc(n.ssid||'(ukryta)'))+(me?' (ESP32 tutaj)':'')+'<br><small>'+esc(n.bssid)+(nm?' · '+esc(nm):'')+' · '+esc(n.enc)+'</small></td>'+
+      '<td>'+n.ch+'</td><td class="nw">'+n.rssi+' dBm<br><small>'+q(n.rssi)+'</small></td></tr>'}).join('');
 }
 // Pi-hole: wstrzymanie blokowania (pomocnik na Pi, tylko przez adres https Tailscale)
 const PH=location.protocol==='https:';

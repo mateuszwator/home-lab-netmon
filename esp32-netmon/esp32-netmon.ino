@@ -24,6 +24,7 @@
 #include <esp_netif.h>
 #include <esp_netif_net_stack.h>
 #include <esp_system.h>
+#include <nvs.h>
 #include <lwip/etharp.h>
 #include <time.h>
 #include <vector>
@@ -210,6 +211,51 @@ IPAddress piIp() {
   return PI_IP;
 }
 
+// Czy adres należy do Raspberry Pi (Pi może mieć naraz kabel i Wi-Fi, czyli dwa adresy)
+bool isPiAddr(IPAddress ip) {
+  for (auto& h : hosts) if (h.isPi && h.ip == ip) return true;
+  return ip == PI_IP;
+}
+
+// Po starcie ESP32 lista jest pusta, a wyłączony PC nie odpowiada na skan, więc znikał razem
+// z przyciskiem "Obudź". Dlatego urządzenia z nazwą (zapisane na stronie albo w config.h)
+// wracają na listę od razu, z ostatnim znanym IP; Wake-on-LAN potrzebuje tylko MAC-a.
+void addRestored(const uint8_t* mac) {
+  for (auto& h : hosts) if (!h.shared && !memcmp(h.mac, mac, 6)) return;
+  Host n;
+  memcpy(n.mac, mac, 6);
+  loadSettings(n);
+  if (!n.name.length() && !n.wake) return;
+  n.savedIp = prefs.getUInt(("i" + hostId(n)).c_str(), 0);
+  n.ip = IPAddress(n.savedIp);
+  n.unseen = true;
+  n.missed = MISSED_OFFLINE;
+  n.sinceMs = n.firstSeenMs = n.lastSeenMs = millis();
+  hosts.push_back(n);
+}
+
+void restoreHosts() {
+  for (auto& k : KNOWN_DEVICES) { uint8_t b[6]; if (parseMac(k.mac, b)) addRestored(b); }
+  nvs_iterator_t it = nullptr;
+  esp_err_t r = nvs_entry_find(NVS_DEFAULT_PART_NAME, "netmon", NVS_TYPE_STR, &it);
+  while (r == ESP_OK) {
+    nvs_entry_info_t info;
+    nvs_entry_info(it, &info);
+    uint8_t b[6];
+    bool hex = strlen(info.key) == 12;
+    for (int i = 0; hex && i < 6; i++) {
+      char x[3] = {info.key[2 * i], info.key[2 * i + 1], 0};
+      char* end;
+      b[i] = (uint8_t)strtoul(x, &end, 16);
+      if (*end) hex = false;
+    }
+    if (hex && hosts.size() < MAX_HOSTS) addRestored(b);
+    r = nvs_entry_next(&it);
+  }
+  nvs_release_iterator(it);
+  Serial.printf("[HOSTS] przywrócono %u urządzeń z nazwą\n", hosts.size());
+}
+
 // ============================ Skan ARP ============================
 // Co SCAN_INTERVAL_MS pytamy (ARP) każdy adres w sieci /24 partiami po 6.
 // ARP odpowiada każde podłączone urządzenie, nawet gdy jego firewall blokuje ping.
@@ -266,16 +312,57 @@ void gwCheck(const uint8_t* mac) {
   }
 }
 
+// Wzmacniacz Wi-Fi podstawia za wszystkie swoje urządzenia jeden zastępczy MAC (MAC-NAT).
+// Takie MAC-i (wykryte jako "jeden MAC pod wieloma IP") pamiętamy, a urządzenia za nimi
+// rozpoznajemy po IP (stałe dzięki rezerwacjom DHCP).
+std::vector<std::array<uint8_t, 6>> proxyMacs;
+
+bool isProxy(const uint8_t* m) {
+  for (auto& p : proxyMacs) if (!memcmp(p.data(), m, 6)) return true;
+  return false;
+}
+
+void addProxy(const uint8_t* m) {
+  if (isProxy(m) || proxyMacs.size() >= 4) return;
+  std::array<uint8_t, 6> a;
+  memcpy(a.data(), m, 6);
+  proxyMacs.push_back(a);
+  prefs.putBytes("proxy", proxyMacs.data(), proxyMacs.size() * 6);
+  logEvent("Wykryto wzmacniacz z zastępczym MAC " + macStr(m) + ": urządzenia za nim rozpoznawane po IP");
+}
+
+void loadProxies() {
+  size_t n = prefs.getBytesLength("proxy") / 6;
+  proxyMacs.resize(n);
+  if (n) prefs.getBytes("proxy", proxyMacs.data(), n * 6);
+}
+
 void onSeen(IPAddress ip, const uint8_t* mac) {
   if (ip == WiFi.gatewayIP()) { sweepSawRouter = true; gwCheck(mac); }
 
   Host* h = nullptr;
-  for (auto& x : hosts)
-    if (!memcmp(x.mac, mac, 6) && (!x.shared || x.ip == ip)) { h = &x; break; }
+  bool proxied = false;
+  const bool px = isProxy(mac);
+  if (px) {
+    for (auto& x : hosts)
+      if (!x.shared && x.name.length() && x.ip == ip && !isProxy(x.mac)) { proxied = true; break; }
+    if (proxied) {
+      // urządzenie z nazwą pod tym IP: usuń zdublowany wpis bez nazwy i zaznacz właściwe
+      hosts.erase(std::remove_if(hosts.begin(), hosts.end(), [&](const Host& x) {
+        return x.shared && x.ip == ip && !x.name.length();
+      }), hosts.end());
+      for (auto& x : hosts)
+        if (!x.shared && x.name.length() && x.ip == ip && !isProxy(x.mac)) { h = &x; break; }
+    }
+  }
+  if (!h)
+    for (auto& x : hosts)
+      if (!memcmp(x.mac, mac, 6) && ((!x.shared && !px) || x.ip == ip)) { h = &x; break; }
 
-  bool shared = false;
-  if (h && !h->shared && h->seenSweep == sweepId && h->ip != ip) {
+  bool shared = px && !proxied;          // MAC wzmacniacza bez urządzenia z nazwą pod tym IP: wpis po IP
+  if (h && !px && !h->shared && h->seenSweep == sweepId && h->ip != ip) {
     // ten sam MAC drugi raz w tym skanie, pod innym IP → MAC współdzielony
+    addProxy(mac);
     h->shared = true;
     loadSettings(*h);
     h = nullptr;
@@ -307,6 +394,12 @@ void onSeen(IPAddress ip, const uint8_t* mac) {
   }
 
   h->ip = ip;
+  h->unseen = false;
+  h->proxied = proxied;
+  if (h->name.length() && !h->shared && (uint32_t)ip != h->savedIp) {   // zapis tylko przy zmianie IP
+    h->savedIp = (uint32_t)ip;
+    prefs.putUInt(("i" + hostId(*h)).c_str(), h->savedIp);
+  }
   h->lastSeenMs = millis();
   h->seenSweep = sweepId;
   h->missed = 0;
@@ -421,14 +514,16 @@ void fastTick() {
     lastFastRound = millis();
     fastNext = 0;
   }
-  while (fastNext < (int)hosts.size() && !hosts[fastNext].name.length()) fastNext++;
+  while (fastNext < (int)hosts.size() && (!hosts[fastNext].name.length() || hosts[fastNext].ip == IPAddress())) fastNext++;
   if (fastNext >= (int)hosts.size()) { fastNext = -1; return; }
 
   Host& h = hosts[fastNext++];
   uint8_t mac[6];
-  if (arpProbe(h.ip, mac) && !memcmp(mac, h.mac, 6)) {
-    onSeen(h.ip, h.mac);
-    if (h.port) { int rtt; h.portUp = tcpOpen(h.ip, h.port, 800, rtt) ? 1 : 0; }
+  if (arpProbe(h.ip, mac) && (!memcmp(mac, h.mac, 6) || isProxy(mac))) {
+    String id = hostId(h);
+    onSeen(h.ip, mac);                    // może usunąć zdublowane wpisy, więc h szukamy od nowa
+    Host* p = findHost(id);
+    if (p && p->port) { int rtt; p->portUp = tcpOpen(p->ip, p->port, 800, rtt) ? 1 : 0; }
   } else {
     if (h.missed < 255) h.missed++;
     if (h.online && h.missed >= MISSED_OFFLINE) markOffline(h);
@@ -652,8 +747,14 @@ void watchWake() {
   // etap 1: urządzenie odpowiada w sieci
   if (!wakeNetUp) {
     uint8_t mac[6];
-    if (arpProbe(h->ip, mac) && !memcmp(mac, h->mac, 6)) {
-      onSeen(h->ip, h->mac);
+    bool up = (int32_t)(h->lastSeenMs - wakeSentMs) > 0;      // znaleziony przez skan (np. pod nowym IP)
+    if (!up && h->ip != IPAddress() && arpProbe(h->ip, mac) && (!memcmp(mac, h->mac, 6) || isProxy(mac))) {
+      onSeen(h->ip, mac);
+      up = true;
+      h = findHost(wakeId);
+      if (!h) { wakeId = ""; return; }
+    }
+    if (up) {
       wakeNetUp = true;
       logEvent(hostLabel(*h) + " działa w sieci (po " + after + ")");
       if (!h->port) { wakeId = ""; return; }
@@ -759,10 +860,11 @@ void handleStatus() {
     JsonObject o = arr.add<JsonObject>();
     o["id"]     = hostId(h);
     o["name"]   = h.name;
-    o["ip"]     = h.ip.toString();
+    o["ip"]     = h.ip == IPAddress() ? String("") : h.ip.toString();
+    o["unseen"] = h.unseen;
     o["mac"]    = macStr(h.mac);
     o["rnd"]    = (h.mac[0] & 0x02) != 0;     // MAC losowy/prywatny (zwykle telefon)
-    o["shared"] = h.shared;
+    o["shared"] = h.shared || h.proxied;
     o["online"] = h.online;
     o["since"]  = (millis() - h.sinceMs) / 1000;
     o["seen"]   = (millis() - h.lastSeenMs) / 1000;
@@ -837,7 +939,7 @@ void handleHistory() {
 
 void handlePi() {
   if (!postAllowed()) return;
-  if (web.client().remoteIP() != piIp()) { web.send(403, "application/json", "{\"ok\":false}"); return; }
+  if (!isPiAddr(web.client().remoteIP())) { web.send(403, "application/json", "{\"ok\":false}"); return; }
   String body = web.arg("plain");
   JsonDocument d;
   if (body.length() > 8000 || deserializeJson(d, body) || !d["rows"].is<JsonArray>()) { sendOk(false); return; }
@@ -851,6 +953,48 @@ void handlePi() {
   serializeJson(d, piStatus);
   piStatusMs = millis();
   sendOk(true);
+}
+
+// Sieci Wi-Fi w okolicy (diagnostyka zasięgu i zakłóceń; ESP32 widzi tylko 2,4 GHz).
+// Skan trwa ok. 2-3 s, wynik trzymany 15 s, żeby odświeżanie nie skanowało w kółko.
+const char* encName(wifi_auth_mode_t e) {
+  switch (e) {
+    case WIFI_AUTH_OPEN:          return "otwarta";
+    case WIFI_AUTH_WEP:           return "WEP";
+    case WIFI_AUTH_WPA_PSK:       return "WPA";
+    case WIFI_AUTH_WPA2_PSK:      return "WPA2";
+    case WIFI_AUTH_WPA_WPA2_PSK:  return "WPA/WPA2";
+    case WIFI_AUTH_WPA3_PSK:      return "WPA3";
+    case WIFI_AUTH_WPA2_WPA3_PSK: return "WPA2/WPA3";
+    default:                      return "inne";
+  }
+}
+
+void handleWifiScan() {
+  if (!webAuth()) return;
+  static String cache;
+  static uint32_t cacheMs = 0;
+  if (!cache.length() || millis() - cacheMs > 15000) {
+    int n = WiFi.scanNetworks(false, true, false, 150);
+    JsonDocument d;
+    d["bssid"] = WiFi.BSSIDstr();
+    d["ch"]    = WiFi.channel();
+    JsonArray a = d["nets"].to<JsonArray>();
+    for (int i = 0; i < n; i++) {
+      JsonObject o = a.add<JsonObject>();
+      o["ssid"]  = WiFi.SSID(i);
+      o["bssid"] = WiFi.BSSIDstr(i);
+      o["rssi"]  = WiFi.RSSI(i);
+      o["ch"]    = WiFi.channel(i);
+      o["enc"]   = encName(WiFi.encryptionType(i));
+    }
+    WiFi.scanDelete();
+    cache = "";
+    serializeJson(d, cache);
+    cacheMs = millis();
+  }
+  web.sendHeader("Cache-Control", "no-store");
+  web.send(200, "application/json", cache);
 }
 
 // "To nowy router": zapamiętaj obecny MAC jako właściwy
@@ -896,6 +1040,7 @@ void handleForget() {
   if (it == hosts.end()) { sendOk(false); return; }
   prefs.remove(id.c_str());
   prefs.remove(("p" + id).c_str());
+  prefs.remove(("i" + id).c_str());
   hosts.erase(it);
   sendOk(true);
 }
@@ -911,6 +1056,7 @@ void startWeb() {
   web.on("/netmon/history", HTTP_GET, handleHistory);
   web.on("/netmon/pi", HTTP_POST, handlePi);
   web.on("/netmon/gwaccept", HTTP_POST, handleGwAccept);
+  web.on("/netmon/wifiscan", HTTP_GET, handleWifiScan);
   web.onNotFound([] { web.send(404, "text/plain", "404"); });
   web.begin();
   Serial.printf("[WEB] http://%s/\n", WiFi.localIP().toString().c_str());
@@ -945,23 +1091,39 @@ const char* resetReason() {
   }
 }
 
+uint32_t wifiDownMs = 0;
+uint32_t lastRoamMs = 0;
+uint8_t  curAp[6] = {0};
+bool     apPinned = false;   // WiFi.begin z konkretnym BSSID
+uint8_t  prefAp[6];
+bool     hasPrefAp = false;  // WIFI_BSSID z config.h: punkt dostępu, którego ESP32 ma się trzymać
+
 void connectWifi() {
   WiFi.mode(WIFI_STA);
   WiFi.setHostname(HOSTNAME);
   WiFi.setAutoReconnect(true);
-  // Router i wzmacniacz mają tę samą nazwę sieci: łącz z NAJSILNIEJSZYM (domyślnie: z pierwszym znalezionym).
-  // ESP32 stoi przy Pi, więc trafi na ten sam punkt co Pi; inaczej wzmacniacz psuje ruch Pi <-> ESP32.
+  // Router i wzmacniacze mają tę samą nazwę sieci. ESP32 stoi przy routerze, więc łączy się
+  // właśnie z nim (WIFI_BSSID); gdy go nie znajdzie, z najsilniejszym punktem tej sieci.
   WiFi.setScanMethod(WIFI_ALL_CHANNEL_SCAN);
   WiFi.setSortMethod(WIFI_CONNECT_AP_BY_SIGNAL);
-  WiFi.begin(WIFI_SSID, WIFI_PASS);
   WiFi.setSleep(false);
-  Serial.printf("[WIFI] łączenie z %s", WIFI_SSID);
+  hasPrefAp = parseMac(WIFI_BSSID, prefAp);
+  apPinned = hasPrefAp;
+  if (hasPrefAp) WiFi.begin(WIFI_SSID, WIFI_PASS, 0, prefAp);
+  else WiFi.begin(WIFI_SSID, WIFI_PASS);
+  Serial.printf("[WIFI] łączenie z %s%s", WIFI_SSID, hasPrefAp ? " (router)" : "");
   uint32_t t0 = millis();
   while (WiFi.status() != WL_CONNECTED) {
     led(((millis() / 250) % 2) == 0);
     delay(250);
     Serial.print('.');
-    if (millis() - t0 > 60000) { Serial.println("\n[WIFI] brak połączenia, restart"); ESP.restart(); }
+    if (apPinned && millis() - t0 > 30000) {          // routera nie widać: dowolny punkt tej sieci
+      Serial.print("\n[WIFI] brak routera, łączę z najsilniejszym punktem");
+      apPinned = false;
+      WiFi.disconnect();
+      WiFi.begin(WIFI_SSID, WIFI_PASS);
+    }
+    if (millis() - t0 > 90000) { Serial.println("\n[WIFI] brak połączenia, restart"); ESP.restart(); }
   }
   led(false);
   Serial.printf("\n[WIFI] OK, IP %s, brama %s, RSSI %d dBm\n", WiFi.localIP().toString().c_str(),
@@ -969,7 +1131,58 @@ void connectWifi() {
   applyDns();
 }
 
-uint32_t wifiDownMs = 0;
+// Nazwa punktu dostępu: urządzenie z listy o tym samym MAC (np. "Wzmacniacz"), inaczej sam BSSID.
+String apName(const uint8_t* b) {
+  for (auto& h : hosts) if (h.name.length() && !memcmp(h.mac, b, 6)) return h.name + " (" + macStr(b) + ")";
+  return macStr(b);
+}
+
+// Zmiana punktu dostępu = zdarzenie. Ważne, bo przy wzmacniaczu z tą samą nazwą sieci urządzenia
+// "po drugiej stronie" widać pod innym MAC-iem i wyglądają na offline.
+void apTick() {
+  const uint8_t* b = WiFi.BSSID();
+  if (!b || !memcmp(b, curAp, 6)) return;
+  bool first = !curAp[0] && !curAp[1] && !curAp[2];
+  memcpy(curAp, b, 6);
+  logEvent(String(first ? "Wi-Fi: połączono przez " : "Wi-Fi: zmiana punktu dostępu na ") + apName(b) +
+           ", " + String(WiFi.RSSI()) + " dBm");
+}
+
+// Po zaniku punktu dostępu ESP32 łączy się z czymkolwiek i zostaje tam, nawet przy -90 dBm.
+// Gdy sygnał jest słaby, co ROAM_CHECK_MS szukaj tej samej sieci z wyraźnie lepszym sygnałem.
+void roamTick() {
+  if (millis() - lastRoamMs < ROAM_CHECK_MS) return;
+  lastRoamMs = millis();
+  int cur = WiFi.RSSI();
+  bool onPref = hasPrefAp && !memcmp(WiFi.BSSID(), prefAp, 6);
+  if (onPref) return;                                   // jesteśmy na routerze
+  if (!hasPrefAp && cur > ROAM_RSSI) return;            // bez ustawionego routera: tylko przy słabym sygnale
+  int n = WiFi.scanNetworks(false, false, false, 120, 0, WIFI_SSID);   // ok. 1,5 s
+  int best = -1;
+  for (int i = 0; i < n; i++) {
+    if (WiFi.SSID(i) != WIFI_SSID) continue;
+    if (hasPrefAp && !memcmp(WiFi.BSSID(i), prefAp, 6)) {   // router znowu widoczny: wracamy do niego
+      int ch = WiFi.channel(i), r = WiFi.RSSI(i);
+      WiFi.scanDelete();
+      logEvent("Wi-Fi: wracam do routera " + macStr(prefAp) + " (" + String(r) + " dBm, było " + String(cur) + " dBm)");
+      WiFi.begin(WIFI_SSID, WIFI_PASS, ch, prefAp);
+      apPinned = true;
+      return;
+    }
+    if (best < 0 || WiFi.RSSI(i) > WiFi.RSSI(best)) best = i;
+  }
+  if (cur > ROAM_RSSI) { WiFi.scanDelete(); return; }
+  if (best >= 0 && WiFi.RSSI(best) >= cur + ROAM_MARGIN && memcmp(WiFi.BSSID(best), WiFi.BSSID(), 6)) {
+    uint8_t b[6]; memcpy(b, WiFi.BSSID(best), 6);
+    int ch = WiFi.channel(best), r = WiFi.RSSI(best);
+    WiFi.scanDelete();
+    logEvent("Wi-Fi: słaby sygnał (" + String(cur) + " dBm), przełączam na " + apName(b) + " (" + String(r) + " dBm)");
+    WiFi.begin(WIFI_SSID, WIFI_PASS, ch, b);
+    apPinned = true;
+    return;
+  }
+  WiFi.scanDelete();
+}
 
 bool wifiOk() {
   if (WiFi.status() == WL_CONNECTED) {
@@ -982,10 +1195,25 @@ bool wifiOk() {
     return true;
   }
   if (!wifiDownMs) { wifiDownMs = millis(); Serial.println("[WIFI] utracono połączenie"); }
+  // przypięty punkt dostępu zniknął: wróć do łączenia z najsilniejszym dowolnym
+  if (apPinned && millis() - wifiDownMs > 20000) { apPinned = false; WiFi.begin(WIFI_SSID, WIFI_PASS); }
   if (millis() - wifiDownMs > WIFI_RESTART_MS) ESP.restart();
   led(((millis() / 500) % 2) == 0);
   delay(200);
   return false;
+}
+
+// Raspberry Pi pyta przez USB "ping" przed restartem ESP32: "pong" = ESP32 działa, zawiodła sieć.
+void serialTick() {
+  static String buf;
+  while (Serial.available()) {
+    char c = Serial.read();
+    if (c == '\n' || c == '\r') {
+      buf.trim();
+      if (buf == "ping") Serial.println("pong");
+      buf = "";
+    } else if (buf.length() < 32) buf += c;
+  }
 }
 
 // ============================ setup / loop ============================
@@ -1002,10 +1230,13 @@ void setup() {
   prefs.begin("netmon", false);
   loadSeen();
   loadOutages();
+  loadProxies();
   gwKnown = prefs.getBytesLength("gwmac") == 6 && prefs.getBytes("gwmac", gwMac, 6) == 6;
   silentBaseline = seenMacs.empty();   // pierwsze uruchomienie w ogóle: nie zgłaszaj wszystkich jako nowe
+  restoreHosts();
 
   connectWifi();
+  lastRoamMs = millis() - ROAM_CHECK_MS + 30000;   // pierwsze sprawdzenie punktu dostępu już po 30 s
   configTzTime(TZ_INFO, "pool.ntp.org", "time.cloudflare.com");
   WOL.setRepeat(3, 100);
   infra[C_ROUTER].ip = WiFi.gatewayIP();
@@ -1018,6 +1249,7 @@ void setup() {
 }
 
 void loop() {
+  serialTick();
   handleButton();
   if (!wifiOk()) return;
   if (millis() - lastDnsFixMs > 10000) { lastDnsFixMs = millis(); applyDns(); }
@@ -1029,6 +1261,8 @@ void loop() {
   web.handleClient();
   watchWake();
   fastTick();
+  apTick();
+  if (!batchPending && !wakeId.length()) roamTick();
   handleButton();
   if (millis() - lastLedMs > 1000) { lastLedMs = millis(); updateLed(); }
   delay(5);
