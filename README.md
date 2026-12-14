@@ -23,7 +23,11 @@ Home network monitor on an ESP32, with a Raspberry Pi companion. The setup is bu
 - `pihole-ctl`: small localhost-only HTTP helper to pause/resume Pi-hole blocking from the dashboard (reachable only through the VPN reverse proxy).
 - `esp-flash`, `esp-log`: flash firmware and read logs of the ESP32 connected to the Pi's USB (DTR/RTS handling so opening the port does not reset the board).
 - `dhcp-enable.sh`, `dhcp-disable.sh`: move DHCP from the ISP router to Pi-hole (static IP for the Pi, reservations, firewall rule) and roll it back.
-- `leds-setup.sh`: Pi LEDs off at night (systemd timer), Ethernet port LEDs off.
+- `leds-setup.sh`: Pi LEDs off at night (systemd timer); Ethernet port LEDs optionally off (`--rj45-off`, applied at next boot).
+- `net-watchdog` + `net-watchdog-setup.sh`: service watchdog run every minute. Restarts Pi-hole if it stops answering, restarts Unbound if upstream resolution fails while the internet is up, and reconnects the network if the router is unreachable. Each repair is rate-limited; only repairs are logged. (The hardware watchdog for full system hangs is already enabled by Raspberry Pi OS.)
+- `pi-backup` + `backup-setup.sh`: weekly backup to a USB stick kept in the Pi. Makes a bootable clone of the system (rsync, only changes; consistent SQLite copies of Pi-hole databases; partition IDs rewritten so the clone boots on its own) plus an archive of settings (Pi-hole Teleporter, configs, scripts). If the SD card dies, remove it and the Pi boots from the stick. Status is shown on the dashboard.
+- `pendrive-sleep.sh`: lets the backup stick autosuspend when idle (disables media-change polling, which otherwise keeps it awake).
+- `journal-setup.sh`: persistent system logs capped at 30 MB, flushed to the SD card every 15 minutes, routine timer noise filtered out.
 
 ## Stack
 ESP32, Raspberry Pi 4 (Debian), Pi-hole + Unbound (recursive DNSSEC resolver), Tailscale, systemd, UFW.
@@ -35,4 +39,5 @@ ESP32, Raspberry Pi 4 (Debian), Pi-hole + Unbound (recursive DNSSEC resolver), T
 
 ## Security notes
 - The dashboard has no login. It is meant to be reachable only from the LAN and through the VPN (HTTPS via `tailscale serve`). Do not expose it to the internet.
+- The backup stick holds a full copy of the Pi, including its Tailscale key and passwords. Treat it like the SD card: keep it in the Pi, not in a pocket.
 - No secrets in this repository. Wi-Fi credentials live in the git-ignored `secrets.h`, and the Pi-hole app password is in a file on the Pi.
